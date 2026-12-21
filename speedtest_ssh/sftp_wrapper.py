@@ -1,85 +1,127 @@
 from collections.abc import Generator
-from contextlib import contextmanager
-from typing import TYPE_CHECKING
-from logging import getLogger
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-import dataclasses
+from socket import socket, socketpair
+from subprocess import PIPE, Popen, TimeoutExpired
+from typing import TYPE_CHECKING
+import os
+import re
 
-from paramiko.config import SSHConfig, SSHConfigDict
 from paramiko import SSHClient
 
-from .config import Config
+from .config import Config, ssh_config_for_transport
+from .util import find_exe, run_cmd
 
 if TYPE_CHECKING:
-    from paramiko import SFTPClient, HostKeys
+    from paramiko import SFTPClient
 
 
 __all__ = ("sftp_wrapper",)
 
 
-_LOG = "SFTPWrapper"
+def _ssh_options(ssh: Path, raw: Config) -> dict[str, list[str]]:
+    """Use OpenSSH itself for Host, Include, Match, and option precedence."""
+    result = run_cmd(ssh, "-G", "-T", *raw.ssh_args(), "--", raw.host, stdout=PIPE, text=True, check=True)
+    options: dict[str, list[str]] = {}
+    for line in result.stdout.splitlines():
+        name, _, value = line.partition(" ")
+        options.setdefault(name, []).append(value)
+    return options
 
 
-def create_paramiko_config(raw: Config) -> dict:
-    """Create a dict for paramiko to use as its config
-
-    Returns:
-        A dict containing info needed for paramiko to ssh
-    """
-    log = getLogger(_LOG)
-    config: dict[str, str | int | None] = dataclasses.asdict(raw)
-    config["username"] = config.pop("user", None)
-    config["hostname"] = config.pop("host").lower()  # type: ignore
-    # Loads ssh config
-    config_f: Path = Path.home() / ".ssh/config"
-    if config_f.exists():
-        log.debug("Loading SSH config from: %s", config_f)
-        ssh_config: SSHConfig = SSHConfig.from_path(str(config_f))
-        global_config: SSHConfigDict = ssh_config.lookup("*")
-        host_config: SSHConfigDict = ssh_config.lookup(raw.host)
-
-        def load(cname: str, name: str) -> None:
-            if config.get(cname, None) is None:
-                value = host_config.get(name, None)
-                value = global_config.get(name, None) if value is None else value
-                if value is not None:
-                    log.debug("  %s: %s", cname, value)
-                    config[cname] = value
-
-        load("port", "port")
-        load("username", "user")
-        load("key_filename", "identityfile")
-    # Install fallbacks
-    if config.get("port", None) is None:
-        log.debug("Assuming port 22")
-        config["port"] = 22
-    return config
+@contextmanager
+def _jump_socket(ssh: Path, raw: Config, jump: str, host: str, port: int) -> Generator[socket]:
+    """Let OpenSSH authenticate the jump hosts and forward the target's SSH stream."""
+    chain, _, last = jump.rpartition(",")
+    user, _, destination = last.rpartition("@")
+    match = re.fullmatch(r"(?:\[([^]]+)\]|([^:]+))(?::([0-9]+))?", destination)
+    if match is None:
+        raise ValueError("Invalid jump destination returned by OpenSSH")
+    bracketed_host, plain_host, jump_port = match.groups()
+    args = [str(ssh), *raw.ssh_args(target=False)]
+    if chain:
+        args.extend(("-J", chain))
+    if user:
+        args.extend(("-l", user))
+    if jump_port:
+        args.extend(("-p", jump_port))
+    args.extend(("-W", f"[{host}]:{port}", "--", bracketed_host or plain_host))
+    local, child = socketpair()
+    with local, child:
+        with Popen(args, stdin=child.fileno(), stdout=child.fileno()) as proxy:  # nosec B603
+            child.close()
+            try:
+                yield local
+            finally:
+                proxy.terminate()
+                try:
+                    proxy.wait(timeout=2)
+                except TimeoutExpired:
+                    proxy.kill()
 
 
-def load_keys(client: SSHClient, host: str, port: int) -> None:
-    """Load available ssh keys into the ssh client"""
-    log = getLogger(_LOG)
-    hosts_f = Path.home() / ".ssh/known_hosts"
-    if hosts_f.exists():
-        log.debug("Installing known hosts from: %s", hosts_f)
-        client.load_host_keys(str(hosts_f))
-    keys: HostKeys = client.get_host_keys()
-    # Paramiko seems overly strict about ssh keys in a way ssh is not
-    log.debug("Relaxing paramiko's knownhosts configuration to align with ssh's")
-    for i in (host, host.lower()):
-        if i in keys:
-            keys[f"[{i}]:{port}"] = keys[i]
+def _load_keys(client: SSHClient, options: dict[str, list[str]], host: str, port: int) -> None:
+    for option in ("globalknownhostsfile", "userknownhostsfile"):
+        for filename in options.get(option, [""])[0].split():
+            path = Path(filename).expanduser()
+            if filename.lower() != "none" and path.is_file():
+                client.load_host_keys(str(path))
+    keys = client.get_host_keys()
+    destination = host if port == 22 else f"[{host}]:{port}"
+    if aliases := options.get("hostkeyalias"):
+        # OpenSSH uses HostKeyAlias verbatim, even for a nondefault port.
+        alias = aliases[0]
+        entries = dict(keys[alias]) if alias in keys else {}
+        keys.clear()
+        for key_type, key in entries.items():
+            keys.add(destination, key_type, key)
+    elif destination not in keys and host in keys:
+        keys[destination] = keys[host]
 
 
 @contextmanager
 def sftp_wrapper(raw: Config) -> Generator[SFTPClient]:
-    """A context manager which yields a conncted SFTPClient"""
-    log = getLogger(_LOG)
-    log.debug("Initializing ssh client")
-    with SSHClient() as client:
-        config: dict[str, str | int | None] = create_paramiko_config(raw)
-        load_keys(client, raw.host, config["port"])  # type: ignore
-        client.connect(**config)  # type: ignore
-        log.debug("Initializing SFTP client")
+    """Yield a connected SFTP client using resolved OpenSSH settings."""
+    ssh = find_exe("ssh")
+    options = _ssh_options(ssh, raw)
+    host = options["hostname"][0]
+    port = int(options["port"][0])
+    user = options["user"][0]
+    jump = options.get("proxyjump", ["none"])[0]
+    if options.get("proxycommand", ["none"])[0].lower() != "none":
+        raise ValueError("The SFTP connection does not support ProxyCommand; use ProxyJump instead")
+    tokens = {
+        "%": "%",
+        "d": str(Path.home()),
+        "h": host,
+        "n": raw.host,
+        "p": str(port),
+        "r": user,
+        "i": str(os.getuid()),
+    }
+    identities = []
+    for filename in options.get("identityfile", []):
+        if filename.lower() == "none":
+            continue
+        path = Path(re.sub(r"%([%dhnpri])", lambda match: tokens[match[1]], filename)).expanduser()
+        # Paramiko treats missing explicit keys as an error rather than skipping them.
+        if Path(str(path).removesuffix("-cert.pub")).is_file():
+            identities.append(str(path))
+    with ExitStack() as stack:
+        sock = None
+        if jump.lower() != "none":
+            transport_config = stack.enter_context(ssh_config_for_transport(raw))
+            sock = stack.enter_context(_jump_socket(ssh, transport_config, jump, host, port))
+        client = stack.enter_context(SSHClient())
+        _load_keys(client, options, host, port)
+        client.connect(
+            hostname=host,
+            port=port,
+            username=user,
+            password=raw.password,
+            key_filename=identities,  # type: ignore[arg-type]  # Paramiko accepts a list.
+            look_for_keys=False,
+            sock=sock,
+        )
         with client.open_sftp() as sftp:
             yield sftp

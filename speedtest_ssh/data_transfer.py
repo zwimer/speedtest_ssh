@@ -12,7 +12,7 @@ from tqdm import tqdm
 
 from .sftp_wrapper import sftp_wrapper
 from .util import find_exe, run_cmd
-from .config import Config
+from .config import Config, ssh_config_for_transport
 
 if TYPE_CHECKING:
     from paramiko import SFTPClient
@@ -72,9 +72,11 @@ class DataTransfer:
         return self
 
     def __exit__(self, *args, **kwargs):
-        self.clean_remote()
-        self._l.debug("Terminating SFTP connection...")
-        self._sftp_cm.__exit__(*args, **kwargs)
+        try:
+            self.clean_remote()
+        finally:
+            self._l.debug("Terminating SFTP connection...")
+            self._sftp_cm.__exit__(*args, **kwargs)
 
     def put(self, local: Path) -> None:
         """Send the local file to be saved at the remote path"""
@@ -131,21 +133,19 @@ class Rsync(DataTransfer):
         except (CalledProcessError, KeyError) as e:
             raise RuntimeError(f"Could not determine rsync version from {self._rsync}") from e
         # Determine rsync command
-        self._flags: list[str | Path] = []
+        self._config = config
+        self._ssh = [str(find_exe("ssh"))]
         self._env = os.environ.copy()
         if config.password is not None:
-            sshpass = find_exe("sshpass")
-            self._flags = [sshpass, "-e"] + self._flags  # type: ignore
+            self._ssh[:0] = [str(find_exe("sshpass")), "-e"]
             self._env["SSHPASS"] = config.password
-        self._flags.extend(("-hh", "--progress" if self._old else "--info=progress2"))
+        self._flags = ["-hh", "--progress" if self._old else "--info=progress2"]
         if self._l.isEnabledFor(INFO):
             self._flags.append("--verbose")
         if self._l.isEnabledFor(DEBUG):
             self._flags.append("-vvv")
-        if config.port is not None:
-            self._flags.append(f"--port={config.port}")
-        # Determine host info
-        self._target: str = ("" if config.user is None else f"{config.user}@") + f"{config.host}:{self._remote_f}"
+        host = config.host if ":" not in config.host or config.host.startswith("[") else f"[{config.host}]"
+        self._target = f"{host}:{self._remote_f}"
 
     def _transfer(self, src: str | Path, dst: str | Path) -> None:
         """
@@ -154,7 +154,10 @@ class Rsync(DataTransfer):
             dst: The location to rsync src to
         """
         try:
-            _ = run_cmd(self._rsync, *self._flags, src, dst, env=self._env, check=True)
+            with ssh_config_for_transport(self._config) as config:
+                # Rsync parses -e itself: double quotes inside quoted arguments are doubled.
+                remote_shell = " ".join('"' + arg.replace('"', '""') + '"' for arg in (*self._ssh, *config.ssh_args()))
+                _ = run_cmd(self._rsync, "-e", remote_shell, *self._flags, "--", src, dst, env=self._env, check=True)
         except CalledProcessError as e:
             raise RuntimeError("Failed to transfer data during speed test") from e
 

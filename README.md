@@ -3,28 +3,27 @@ A simple tool for a quick and easy speedtest between two machines using ssh
 
 # Usage
 
-This tool will attempt to use the `ssh` config in `~/.ssh/config` for fields not provided.
-```bash
-usage: speedtest-ssh [-h] [--version] [-u USERNAME] [--password PASSWORD]
-                     [--port PORT] [--num_seconds NUM_SECONDS]
-                     [-m {rsync,sftp}]
-                     host
+Both transfer modes use the OpenSSH `ssh` executable to read SSH configuration. By default OpenSSH uses its normal config files, including `~/.ssh/config`. Use `-F` (`--ssh-config`) to select an alternate file. An explicit `--user` or `--port` overrides the corresponding config value.
 
-positional arguments:
-  host                  The host to speedtest the conection to
+For example, given an SSH config with these aliases:
 
-options:
-  -h, --help            show this help message and exit
-  --version             show program's version number and exit
-  -u USERNAME, --username USERNAME
-                        The username to use to ssh
-  --password PASSWORD   The password to use to ssh
-  --port PORT           The port to use to ssh
-  --num_seconds NUM_SECONDS
-                        An approximate amount of time this test should take
-  -m {rsync,sftp}, --mode {rsync,sftp}
-                        The speedtest method. Defaults to rsync
+```sshconfig
+Host bench-jump
+    HostName bastion.example.com
+    User gateway
+
+Host bench
+    HostName target.example.com
+    User benchmark
+    ProxyJump bench-jump
 ```
+
+```bash
+speedtest-ssh -F ./benchmark.conf bench
+speedtest-ssh -F ./benchmark.conf --mode rsync bench
+```
+
+SFTP is the default mode. OpenSSH authenticates the jump hosts; Paramiko authenticates and verifies the host key of the final SFTP server. Provision known-hosts entries before running the benchmark. The SFTP connection supports `ProxyJump`, not arbitrary `ProxyCommand` directives. `--ping` is a separate direct ICMP check and does not traverse the jump hosts. Run `speedtest-ssh --help` for all options.
 
 # Notes
 

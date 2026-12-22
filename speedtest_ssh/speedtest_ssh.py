@@ -118,7 +118,7 @@ def cli() -> None:
         "-s", "--seconds", type=int, default=20, help="An approximate number of seconds the speed tests should take"
     )
     modes.add_argument(
-        "-m", "--mode", choices=["rsync", "sftp"], default="sftp", help="The speedtest method. Defaults to rsync"
+        "-m", "--mode", choices=["rsync", "sftp"], default="sftp", help="The speedtest method. Defaults to sftp"
     )
     argcomplete.autocomplete(parser)  # Tab completion
     ns = vars(parser.parse_args())
